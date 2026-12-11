@@ -1,0 +1,104 @@
+name: Publish doop
+
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/**']
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: publish-doop
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: animittahq-aws-any
+    permissions:
+      packages: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      revision: ${{ steps.resolve.outputs.revision }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - id: resolve
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const upstream = {owner: 'doop-design', repo: 'doop'};
+            const releases = await github.paginate(github.rest.repos.listReleases, {...upstream, per_page: 100});
+            const versions = releases.filter(r => !r.draft && !r.prerelease && /^vd+.d+.d+$/.test(r.tag_name));
+            versions.sort((a, b) => b.tag_name.localeCompare(a.tag_name, 'en', {numeric: true}));
+            if (!versions.length) throw new Error('No stable upstream release found');
+            const version = versions[0].tag_name;
+            const {data: commit} = await github.rest.repos.getCommit({...upstream, ref: version});
+            core.info(`Building candidate: ${version} at ${commit.sha}`);
+            let publish = true;
+            if (context.eventName === 'schedule') {
+              try {
+                for await (const page of github.paginate.iterator(github.rest.packages.getAllPackageVersionsForPackageOwnedByOrg, {
+                  org: context.repo.owner, package_type: 'container', package_name: 'doop', per_page: 100
+                })) {
+                  if (page.data.some(p => [version, 'latest'].every(t => p.metadata.container.tags.includes(t)))) {
+                    publish = false;
+                    break;
+                  }
+                }
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+            core.setOutput('publish', publish);
+            core.setOutput('version', version);
+            core.setOutput('revision', commit.sha);
+
+  amd64:
+    needs: release
+    if: needs.release.outputs.publish == 'true'
+    permissions:
+      packages: write
+    uses: ./.github/workflows/build.yml
+    with:
+      runner: animittahq-aws-x64
+      arch: amd64
+      revision: ${{ needs.release.outputs.revision }}
+      version: ${{ needs.release.outputs.version }}
+
+  arm64:
+    needs: release
+    if: needs.release.outputs.publish == 'true'
+    permissions:
+      packages: write
+    uses: ./.github/workflows/build.yml
+    with:
+      runner: animittahq-aws-arm64
+      arch: arm64
+      revision: ${{ needs.release.outputs.revision }}
+      version: ${{ needs.release.outputs.version }}
+
+  publish:
+    needs: [release, amd64, arm64]
+    runs-on: animittahq-aws-any
+    permissions:
+      packages: write
+    env:
+      IMAGE: ghcr.io/animittahq/doop
+      VERSION: ${{ needs.release.outputs.version }}
+      AMD64: ${{ needs.amd64.outputs.digest }}
+      ARM64: ${{ needs.arm64.outputs.digest }}
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish and verify the multi-platform index
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" \
+            "$IMAGE@$AMD64" "$IMAGE@$ARM64"
+          docker buildx imagetools inspect "$IMAGE:$VERSION" --raw | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
